@@ -1,0 +1,21 @@
+#!/bin/bash
+
+destination=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o)
+      shift
+      destination="${1:-}"
+      ;;
+  esac
+  shift
+done
+
+if [ "${TEST_UPDATE_SCENARIO:-success}" = "failure" ]; then
+  exit 22
+fi
+if [ -z "$destination" ] || [ -z "${TEST_UPDATE_SOURCE:-}" ]; then
+  exit 1
+fi
+cp "$TEST_UPDATE_SOURCE" "$destination"

@@ -89,6 +89,13 @@ function assertContains() {
   fi
 }
 
+function assertFilesEqual() {
+  if ! cmp -s "$1" "$2"; then
+    echo "    files differ: $1 and $2" >&2
+    return 1
+  fi
+}
+
 function testMissingArguments() {
   beginCase missing-arguments
   runCli happy
@@ -182,6 +189,108 @@ function testEmptyDatabase() {
   assertEqual 0 "$(wc -l < /tmp/tables/table-paths.jsonl | tr -d ' ')" "empty path manifest"
 }
 
+function testUpdate() {
+  local installed="$testRoot/update-bin/dbscrape"
+  local updateSource="$testRoot/update-source"
+
+  beginCase update
+  mkdir -p "${installed%/*}"
+  cp "$repoDir/dbscrape" "$installed" || return 1
+  chmod 0755 "$installed" || return 1
+  cp "$repoDir/dbscrape" "$updateSource" || return 1
+  printf "\n# newer release fixture\n" >> "$updateSource"
+  TEST_UPDATE_SOURCE="$updateSource"
+  TEST_UPDATE_SCENARIO=success
+  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
+
+  if (cd "$testRoot" && CDPATH="$testRoot" PATH="$fakeBin:$PATH" update-bin/dbscrape update) \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  assertEqual 0 "$CLI_STATUS" "update status" || return 1
+  assertFilesEqual "$updateSource" "$installed" || return 1
+  assertContains "Updated dbscrape at:" "$TEST_STATE_DIR/stdout" || return 1
+
+  if PATH="$fakeBin:$PATH" "$installed" update \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  assertEqual 0 "$CLI_STATUS" "up-to-date status" || return 1
+  assertContains "dbscrape is already up to date" "$TEST_STATE_DIR/stdout"
+}
+
+function testFailedUpdatePreservesExecutable() {
+  local installed="$testRoot/failed-update-bin/dbscrape"
+  local original="$testRoot/failed-update-original"
+
+  beginCase failed-update
+  mkdir -p "${installed%/*}"
+  cp "$repoDir/dbscrape" "$installed" || return 1
+  chmod 0755 "$installed" || return 1
+  cp "$installed" "$original" || return 1
+  printf "not a Bash script\n" > "$testRoot/invalid-update"
+  TEST_UPDATE_SOURCE="$testRoot/invalid-update"
+  TEST_UPDATE_SCENARIO=success
+  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
+
+  if PATH="$fakeBin:$PATH" "$installed" update \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  [ "$CLI_STATUS" -ne 0 ] || return 1
+  assertFilesEqual "$original" "$installed" || return 1
+  assertContains "Downloaded dbscrape release failed validation" "$TEST_STATE_DIR/stderr" || return 1
+
+  TEST_UPDATE_SOURCE="$repoDir/dbscrape"
+  TEST_UPDATE_SCENARIO=failure
+  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
+  if PATH="$fakeBin:$PATH" "$installed" update \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  [ "$CLI_STATUS" -ne 0 ] || return 1
+  assertFilesEqual "$original" "$installed" || return 1
+  assertContains "Unable to download the latest dbscrape release" "$TEST_STATE_DIR/stderr"
+}
+
+function testUpdatePreservesSymlink() {
+  local actual="$testRoot/symlink-actual/dbscrape"
+  local linked="$testRoot/symlink-bin/dbscrape"
+  local updateSource="$testRoot/symlink-update-source"
+
+  beginCase symlink-update
+  mkdir -p "${actual%/*}" "${linked%/*}"
+  cp "$repoDir/dbscrape" "$actual" || return 1
+  chmod 0755 "$actual" || return 1
+  ln -s "../symlink-actual/dbscrape" "$linked" || return 1
+  cp "$repoDir/dbscrape" "$updateSource" || return 1
+  printf "\n# symlink update fixture\n" >> "$updateSource"
+  TEST_UPDATE_SOURCE="$updateSource"
+  TEST_UPDATE_SCENARIO=success
+  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
+
+  if PATH="$fakeBin:$PATH" "$linked" update \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  assertEqual 0 "$CLI_STATUS" "symlink update status" || return 1
+  [ -L "$linked" ] || {
+    echo "    update replaced executable symlink: $linked" >&2
+    return 1
+  }
+  assertFilesEqual "$updateSource" "$actual"
+}
+
 function runTest() {
   local name="$1"
   local testFunction="$2"
@@ -202,6 +311,9 @@ runTest "snapshots and failures" testSnapshotsAndFailures
 runTest "legal PostgreSQL identifiers" testLegalIdentifiers
 runTest "five-job concurrency limit" testConcurrencyLimit
 runTest "empty database" testEmptyDatabase
+runTest "self-update and current-version check" testUpdate
+runTest "failed and invalid updates preserve executable" testFailedUpdatePreservesExecutable
+runTest "self-update preserves executable symlink" testUpdatePreservesSymlink
 
 echo
 echo "$passed passed, $failed failed"

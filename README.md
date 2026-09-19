@@ -10,7 +10,12 @@ Requires Bash 3.2 or newer, `curl`, and the PostgreSQL `psql` client.
 curl -fsSL https://raw.githubusercontent.com/frittlechasm/dbscrape/main/install.sh | bash
 ```
 
-The installer places `dbscrape` in `$HOME/.local/bin`, which must be on `PATH`. Run the same command again to upgrade to the latest release.
+The installer places `dbscrape` in `$HOME/.local/bin`, which must be on `PATH`.
+Upgrade an installed copy to the latest release with:
+
+```bash
+dbscrape update
+```
 
 To choose another directory:
 
@@ -29,6 +34,7 @@ rm "$HOME/.local/bin/dbscrape"
 
 ```bash
 dbscrape <username> <host[:port]> <database>
+dbscrape update
 ```
 
 `dbscrape` prompts for the password without echoing it. For automation, provide the password through the runtime's secret store:

@@ -4,6 +4,118 @@
 # Propagate a failed psql command through pipelines that redirect its output.
 set -o pipefail
 
+DBSCRAPE_UPDATE_URL="${DBSCRAPE_UPDATE_URL:-https://github.com/frittlechasm/dbscrape/releases/latest/download/dbscrape}"
+
+function usage() {
+  cat <<'USAGE'
+Usage: dbscrape <username> <host[:port]> <database>
+  dbscrape update
+USAGE
+}
+
+function cleanupUpdate() {
+  if [ -n "${updateFile:-}" ] && [ -f "$updateFile" ]; then
+    rm -f "$updateFile"
+  fi
+}
+
+function resolveUpdateTarget() {
+  local invokedPath="$0"
+  local linkCount=0
+  local linkTarget
+  local targetDir
+  local targetName
+
+  case "$invokedPath" in
+    */*) ;;
+    *) invokedPath="$(command -v "$invokedPath" 2>/dev/null)" ;;
+  esac
+  if [ -z "$invokedPath" ]; then
+    echo "Unable to locate the installed dbscrape executable" >&2
+    return 1
+  fi
+
+  targetDir="${invokedPath%/*}"
+  targetName="${invokedPath##*/}"
+  if [ "$targetDir" = "$invokedPath" ]; then
+    targetDir="."
+  elif [ -z "$targetDir" ]; then
+    targetDir="/"
+  fi
+  targetDir="$(CDPATH= cd -P "$targetDir" 2>/dev/null && pwd)" || {
+    echo "Unable to locate the installed dbscrape directory" >&2
+    return 1
+  }
+  updateTarget="$targetDir/$targetName"
+
+  # Update the executable behind a symlink without replacing the link itself.
+  while [ -L "$updateTarget" ]; do
+    linkCount=$((linkCount + 1))
+    if [ "$linkCount" -gt 40 ]; then
+      echo "Unable to resolve installed dbscrape symlink: $updateTarget" >&2
+      return 1
+    fi
+    linkTarget="$(readlink "$updateTarget")" || {
+      echo "Unable to resolve installed dbscrape symlink: $updateTarget" >&2
+      return 1
+    }
+    case "$linkTarget" in
+      /*) invokedPath="$linkTarget" ;;
+      *) invokedPath="${updateTarget%/*}/$linkTarget" ;;
+    esac
+    targetDir="${invokedPath%/*}"
+    targetName="${invokedPath##*/}"
+    targetDir="$(CDPATH= cd -P "$targetDir" 2>/dev/null && pwd)" || {
+      echo "Unable to locate the installed dbscrape directory" >&2
+      return 1
+    }
+    updateTarget="$targetDir/$targetName"
+  done
+
+  if [ ! -f "$updateTarget" ]; then
+    echo "Installed dbscrape is not a regular file: $updateTarget" >&2
+    return 1
+  fi
+}
+
+function updateCli() {
+  local firstLine
+
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Missing required command: curl" >&2
+    return 1
+  fi
+  resolveUpdateTarget || return 1
+
+  updateFile="$(mktemp "${updateTarget%/*}/.dbscrape.XXXXXX")" || {
+    echo "Unable to create an update file beside: $updateTarget" >&2
+    return 1
+  }
+  trap cleanupUpdate EXIT
+  trap 'cleanupUpdate; exit 1' HUP INT TERM
+
+  if ! curl -fsSL "$DBSCRAPE_UPDATE_URL" -o "$updateFile"; then
+    echo "Unable to download the latest dbscrape release" >&2
+    return 1
+  fi
+  IFS= read -r firstLine < "$updateFile"
+  if [ ! -s "$updateFile" ] || [ "$firstLine" != "#!/bin/bash" ] \
+    || ! "$BASH" -n "$updateFile"; then
+    echo "Downloaded dbscrape release failed validation" >&2
+    return 1
+  fi
+  if cmp -s "$updateTarget" "$updateFile"; then
+    echo "dbscrape is already up to date"
+    return 0
+  fi
+  if ! chmod 0755 "$updateFile" || ! mv -f "$updateFile" "$updateTarget"; then
+    echo "Unable to replace installed dbscrape at: $updateTarget" >&2
+    return 1
+  fi
+  updateFile=""
+  echo "Updated dbscrape at: $updateTarget"
+}
+
 function cleanupRunDir() {
   if [ -n "$runDir" ] && [ -d "$runDir" ]; then
     find "$runDir" -depth -delete
@@ -120,8 +232,13 @@ ORDER BY ordinal_position;
         > "$outputDir/full-details.txt"
 }
 
+if [ "$#" -eq 1 ] && [ "$1" = "update" ]; then
+  updateCli
+  exit $?
+fi
+
 if [ "$#" -ne 3 ]; then
-  echo "Usage: dbscrape <username> <host> <database>" >&2
+  usage >&2
   exit 1
 fi
 
