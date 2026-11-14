@@ -6,9 +6,38 @@ tableHex=""
 connectionHost=""
 connectionPort=""
 
-if [ "${PGPASSWORD:-}" != "${TEST_EXPECTED_PASSWORD:-}" ]; then
-  echo "unexpected PGPASSWORD" >&2
+if [ "${PGPASSWORD+x}" = "x" ] || [ "${password+x}" = "x" ]; then
+  echo "password leaked into child environment" >&2
   exit 1
+fi
+if [ "${PGSSLMODE:-}" != "${TEST_EXPECTED_SSLMODE:-verify-full}" ]; then
+  echo "unexpected SSL mode" >&2
+  exit 1
+fi
+if [ -n "${TEST_EXPECTED_PASSFILE:-}" ]; then
+  if [ "${PGPASSFILE:-}" != "$TEST_EXPECTED_PASSFILE" ]; then
+    echo "caller passfile was overridden" >&2
+    exit 1
+  fi
+else
+  if [ -z "${PGPASSFILE:-}" ] || [ ! -f "$PGPASSFILE" ] || [ ! -O "$PGPASSFILE" ]; then
+    echo "missing private password file" >&2
+    exit 1
+  fi
+  IFS= read -r passfileLine < "$PGPASSFILE"
+  if [ "$passfileLine" != "${TEST_EXPECTED_PASSFILE_LINE:-*:*:*:*:p@ ss/word}" ]; then
+    echo "unexpected password file serialization" >&2
+    exit 1
+  fi
+  case "$(LC_ALL=C ls -ld "$PGPASSFILE")" in
+    -rw-------*) ;;
+    *) echo "unsafe password file permissions" >&2; exit 1 ;;
+  esac
+  case "$(LC_ALL=C ls -ld "${PGPASSFILE%/*}")" in
+    drwx------*) ;;
+    *) echo "unsafe password directory permissions" >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$PGPASSFILE" >> "$TEST_STATE_DIR/passfiles"
 fi
 
 case " $* " in
@@ -39,6 +68,10 @@ while [ "$#" -gt 0 ]; do
       connectionPort="$2"
       shift 2
       ;;
+    -w)
+      noPasswordPrompt=yes
+      shift
+      ;;
     -U|-d|-F)
       shift 2
       ;;
@@ -47,6 +80,11 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "${noPasswordPrompt:-}" != "yes" ]; then
+  echo "psql may prompt for a password in a worker" >&2
+  exit 1
+fi
 
 if [ -z "$commandText" ]; then
   commandText="$(cat)"
@@ -93,17 +131,17 @@ case "$commandText" in
         exit 0
         ;;
       identifiers)
-        emitRecord "7075626c6963" "4f72646572204974656d73" "7075626c69632e224f72646572204974656d7322" "order-items--03000deb" '{"directory" : "order-items--03000deb", "schema" : "public", "table" : "Order Items"}'
-        emitRecord "7075626c6963" "4f726465722d4974656d73" "7075626c69632e224f726465722d4974656d7322" "order-items--62b48187" '{"directory" : "order-items--62b48187", "schema" : "public", "table" : "Order-Items"}'
-        emitRecord "73616c65732064617461" "706174682f7461626c65" "2273616c65732064617461222e22706174682f7461626c6522" "sales-data.path-table" '{"directory" : "sales-data.path-table", "schema" : "sales data", "table" : "path/table"}'
+        emitRecord "7075626c6963" "4f72646572204974656d73" "7075626c69632e224f72646572204974656d7322" "order-items--03000deb" '{"directory" : "order-items--03000deb", "schema" : "public", "table" : "Order Items"}' # pragma: allowlist secret - synthetic identifier fixture
+        emitRecord "7075626c6963" "4f726465722d4974656d73" "7075626c69632e224f726465722d4974656d7322" "order-items--62b48187" '{"directory" : "order-items--62b48187", "schema" : "public", "table" : "Order-Items"}' # pragma: allowlist secret - synthetic identifier fixture
+        emitRecord "73616c65732064617461" "706174682f7461626c65" "2273616c65732064617461222e22706174682f7461626c6522" "sales-data.path-table" '{"directory" : "sales-data.path-table", "schema" : "sales data", "table" : "path/table"}' # pragma: allowlist secret - synthetic identifier fixture
         emitRecord "7075626c6963" "2e" "7075626c69632e222e22" "table" '{"directory" : "table", "schema" : "public", "table" : "."}'
-        emitRecord "7075626c6963" "636166c3a9" "7075626c69632e22636166c3a922" "cafe" '{"directory" : "cafe", "schema" : "public", "table" : "café"}'
-        emitRecord "7075626c6963" "3130302520646f6e65" "7075626c69632e223130302520646f6e6522" "100%-done" '{"directory" : "100%-done", "schema" : "public", "table" : "100% done"}'
-        emitRecord "7075626c6963" "6c696e650a627265616b" "7075626c69632e226c696e650a627265616b22" "line-break" '{"directory" : "line-break", "schema" : "public", "table" : "line\nbreak"}'
+        emitRecord "7075626c6963" "636166c3a9" "7075626c69632e22636166c3a922" "cafe" '{"directory" : "cafe", "schema" : "public", "table" : "café"}' # pragma: allowlist secret - synthetic identifier fixture
+        emitRecord "7075626c6963" "3130302520646f6e65" "7075626c69632e223130302520646f6e6522" "100%-done" '{"directory" : "100%-done", "schema" : "public", "table" : "100% done"}' # pragma: allowlist secret - synthetic identifier fixture
+        emitRecord "7075626c6963" "6c696e650a627265616b" "7075626c69632e226c696e650a627265616b22" "line-break" '{"directory" : "line-break", "schema" : "public", "table" : "line\nbreak"}' # pragma: allowlist secret - synthetic identifier fixture
         emitRecord "7075626c6963" "736179226869" "7075626c69632e227361792222686922" "say-hi" '{"directory" : "say-hi", "schema" : "public", "table" : "say\"hi"}'
         ;;
       replacement)
-        emitRecord "7075626c6963" "6f7264657273" "7075626c69632e6f7264657273" "orders" '{"directory" : "orders", "schema" : "public", "table" : "orders"}'
+        emitRecord "7075626c6963" "6f7264657273" "7075626c69632e6f7264657273" "orders" '{"directory" : "orders", "schema" : "public", "table" : "orders"}' # pragma: allowlist secret - synthetic identifier fixture
         ;;
       concurrency)
         for number in 1 2 3 4 5 6; do

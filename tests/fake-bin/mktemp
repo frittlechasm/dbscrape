@@ -1,0 +1,7 @@
+#!/bin/bash
+
+if [ "${PGPASSWORD+x}" = "x" ] || [ "${password+x}" = "x" ]; then
+  echo "password leaked into helper environment" >&2
+  exit 1
+fi
+exec "$TEST_REAL_MKTEMP" "$@"

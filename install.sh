@@ -20,7 +20,7 @@ function checkDependencies() {
   local dependency
   local missingDependencies=()
 
-  for dependency in curl psql; do
+  for dependency in curl psql perl; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
       missingDependencies+=("$dependency")
     fi

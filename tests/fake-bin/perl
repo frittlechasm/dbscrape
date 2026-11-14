@@ -1,0 +1,37 @@
+#!/bin/bash
+
+if [ "$#" -ne 5 ] || [ "$1" != "-e" ] || [ "$3" != "--" ]; then
+  exec "$TEST_REAL_PERL" "$@"
+fi
+sourcePath="$4"
+targetPath="$5"
+case "${TEST_PUBLISH_RACE:-}" in
+  fail-restore)
+    [ "$targetPath" != "$TEST_OUTPUT_TARGET" ] || exit 1
+    ;;
+  fail-final)
+    if [ "$targetPath" = "$TEST_OUTPUT_TARGET" ]; then
+      case "$sourcePath" in
+        */dbscrape-backup.*/tables) ;;
+        *) exit 1 ;;
+      esac
+    fi
+    ;;
+esac
+"$TEST_REAL_PERL" "$@" || exit $?
+
+if [ "$sourcePath" = "$TEST_OUTPUT_TARGET" ]; then
+  case "${TEST_PUBLISH_RACE:-}" in
+    fail-backup-verification)
+      exit 1
+      ;;
+    directory)
+      mkdir "$TEST_OUTPUT_TARGET" || exit 1
+      printf 'forged\n' > "$TEST_OUTPUT_TARGET/attacker-marker"
+      ;;
+    symlink)
+      mkdir "$TEST_STATE_DIR/redirect" || exit 1
+      ln -s "$TEST_STATE_DIR/redirect" "$TEST_OUTPUT_TARGET" || exit 1
+      ;;
+  esac
+fi

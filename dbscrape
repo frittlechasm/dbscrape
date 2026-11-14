@@ -4,6 +4,12 @@
 # Propagate a failed psql command through pipelines that redirect its output.
 set -o pipefail
 
+# Capture legacy input before any child process can inherit it.
+password="${PGPASSWORD-}"
+passwordProvided="${PGPASSWORD+x}"
+unset PGPASSWORD
+export -n password
+
 DBSCRAPE_UPDATE_URL="${DBSCRAPE_UPDATE_URL:-https://github.com/frittlechasm/dbscrape/releases/latest/download/dbscrape}"
 
 function usage() {
@@ -117,6 +123,9 @@ function updateCli() {
 }
 
 function cleanupRunDir() {
+  if [ -n "${previousSnapshot:-}" ] && [ -d "$previousSnapshot" ]; then
+    echo "Previous snapshot retained at: $previousSnapshot" >&2
+  fi
   if [ -n "$runDir" ] && [ -d "$runDir" ]; then
     find "$runDir" -depth -delete
   fi
@@ -133,27 +142,41 @@ function validateOutputTarget() {
   fi
 }
 
-# Publish only a complete scrape and restore the previous snapshot if the move fails.
+# Core rename addresses the exact target, unlike mv's destination-directory behavior.
+# lstat verifies the moved inode without following a target symlink.
+function renameSnapshot() {
+  perl -e '
+    my @source = lstat $ARGV[0];
+    @source or die "Unable to inspect snapshot: $!\n";
+    rename $ARGV[0], $ARGV[1] or die "Snapshot rename failed: $!\n";
+    my @target = lstat $ARGV[1];
+    @target && $source[0] == $target[0] && $source[1] == $target[1] && $target[4] == $>
+      or die "Unable to verify snapshot identity and owner\n";
+  ' -- "$1" "$2"
+}
+
+# Retain the private backup if another entry prevents exact-path restoration.
 function publishSnapshot() {
   local backupRoot
-  local previous
   local target="/tmp/tables"
 
   validateOutputTarget || return 1
   backupRoot="$(mktemp -d /tmp/dbscrape-backup.XXXXXX)" || return 1
-  previous="$backupRoot/tables"
+  previousSnapshot="$backupRoot/tables"
 
-  if [ -e "$target" ] && ! mv "$target" "$previous"; then
-    find "$backupRoot" -depth -delete
+  if [ -e "$target" ] && ! renameSnapshot "$target" "$previousSnapshot"; then
+    [ -e "$previousSnapshot" ] || find "$backupRoot" -depth -delete
     return 1
   fi
 
-  if mv "$outputRoot" "$target"; then
+  if renameSnapshot "$outputRoot" "$target"; then
     find "$backupRoot" -depth -delete
     return 0
   fi
 
-  [ ! -e "$previous" ] || mv "$previous" "$target"
+  if [ -e "$previousSnapshot" ]; then
+    renameSnapshot "$previousSnapshot" "$target" || return 1
+  fi
   find "$backupRoot" -depth -delete
   return 1
 }
@@ -198,7 +221,7 @@ function runPsql() {
   if [ -n "$port" ]; then
     connectionArgs+=(-p "$port")
   fi
-  PGPASSWORD="$password" psql -X -v ON_ERROR_STOP=1 \
+  psql -X -w -v ON_ERROR_STOP=1 \
     "${connectionArgs[@]}" "$@"
 }
 
@@ -242,15 +265,18 @@ if [ "$#" -ne 3 ]; then
   exit 1
 fi
 
-if ! command -v psql >/dev/null 2>&1; then
-  echo "Missing required command: psql" >&2
-  exit 1
-fi
+for requiredCommand in psql perl; do
+  if ! command -v "$requiredCommand" >/dev/null 2>&1; then
+    echo "Missing required command: $requiredCommand" >&2
+    exit 1
+  fi
+done
 
 username="$1"
 hostArgument="$2"
 database="$3"
 runDir=""
+previousSnapshot=""
 port=""
 
 case "$hostArgument" in
@@ -286,21 +312,20 @@ if [ -z "$host" ] || { [ -n "$port" ] && { [ "$port" -lt 1 ] || [ "$port" -gt 65
   exit 1
 fi
 
-if [ "${PGPASSWORD+x}" = "x" ]; then
-  password="$PGPASSWORD"
-elif [ -t 0 ]; then
-  printf "Password: " >&2
+# Environment defaults stay below explicit connection strings and service settings
+# in libpq's precedence. SSL-capable libpq ignores SSL mode for Unix-domain sockets.
+export PGSSLMODE="${PGSSLMODE:-verify-full}"
+
+if [ "$passwordProvided" != "x" ] && [ -z "${PGPASSFILE:-}" ] && [ -t 0 ]; then
+  printf "Password (leave empty to use libpq credentials): " >&2
   if ! IFS= read -r -s password; then
     printf "\nUnable to read database password\n" >&2
     exit 1
   fi
   printf "\n" >&2
-else
-  echo "Password required: set PGPASSWORD or run dbscrape from an interactive terminal" >&2
-  exit 1
 fi
 
-if ! cd /tmp/ || ! validateOutputTarget; then
+if ! cd /tmp/ || [ ! -k . ] || ! validateOutputTarget; then
   echo "Unable to prepare /tmp/tables" >&2
   exit 1
 fi
@@ -311,6 +336,26 @@ runDir="$(mktemp -d /tmp/dbscrape.XXXXXX)" || {
 outputRoot="$runDir/tables"
 recordsFile="$runDir/table-records"
 trap cleanupRunDir EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -n "$password" ]; then
+  case "$password" in
+    *$'\n'*|*$'\r'*)
+      echo "Password must not contain line breaks in libpq passfile input" >&2
+      exit 1
+      ;;
+  esac
+  # Serialize a single password using libpq's documented passfile escaping.
+  password="${password//\\/\\\\}"
+  password="${password//:/\\:}"
+  export PGPASSFILE="$runDir/pgpass"
+  if ! (umask 077; printf '*:*:*:*:%s\n' "$password" > "$PGPASSFILE"); then
+    echo "Unable to prepare database password file" >&2
+    exit 1
+  fi
+fi
+unset password
+
 if ! mkdir "$outputRoot" || ! cd "$outputRoot" \
   || ! : > tables.txt || ! : > table-paths.jsonl; then
   echo "Unable to prepare staged table output" >&2

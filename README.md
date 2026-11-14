@@ -4,7 +4,7 @@
 
 ## Install
 
-Requires Bash 3.2 or newer, `curl`, and the PostgreSQL `psql` client.
+Requires Bash 3.2 or newer, `curl`, Perl, and the PostgreSQL `psql` client.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/frittlechasm/dbscrape/main/install.sh | bash
@@ -37,11 +37,24 @@ dbscrape <username> <host[:port]> <database>
 dbscrape update
 ```
 
-`dbscrape` prompts for the password without echoing it. For automation, provide the password through the runtime's secret store:
+For automation, use libpq's `PGPASSFILE` or `~/.pgpass` with mode `0600`:
 
 ```bash
-PGPASSWORD="$DB_PASSWORD" dbscrape app_user localhost app_database
+PGPASSFILE="$HOME/.config/dbscrape/pgpass" dbscrape app_user db.example.com app_database
 ```
+
+See the [libpq password-file format](https://www.postgresql.org/docs/current/libpq-pgpass.html).
+An interactive run prompts without echoing; leave it empty to use existing libpq credentials.
+Legacy `PGPASSWORD` input remains supported. It is removed from child environments and copied to a private, temporary passfile,
+which is deleted on exit. Prefer a passfile to avoid exposing the initial process environment. Password input cannot contain line breaks.
+Compatibility: an explicit `passfile=` in conninfo or a service now takes precedence over legacy `PGPASSWORD` or prompted input.
+To use a different password, update that explicit passfile or remove its setting.
+
+TCP connections default to `sslmode=verify-full`. Configure a trusted CA with `PGSSLROOTCERT` or `~/.postgresql/root.crt`.
+Explicit `PGSSLMODE`, connection-string settings, and service-file settings retain libpq's precedence.
+For a local server without TLS, opt out explicitly with `PGSSLMODE=disable`. Unix-domain socket connections do not use TLS.
+The default requires an SSL-capable libpq build. Builds without SSL need `PGSSLMODE=disable`, including for Unix-domain sockets.
+See [libpq SSL configuration](https://www.postgresql.org/docs/current/libpq-ssl.html).
 
 Bracketed IPv6 hosts are supported, for example `[::1]:5433`.
 
@@ -68,7 +81,8 @@ A successful scrape replaces `/tmp/tables` with a fresh snapshot:
 
 ## Supported tables and names
 
-`dbscrape` includes ordinary, non-partition tables from user schemas. It excludes views, materialized views, foreign tables, partitioned tables, partitions, `information_schema`, and PostgreSQL-managed schemas.
+`dbscrape` includes ordinary, non-partition tables from user schemas. It excludes views, materialized views, foreign tables, partitioned tables,
+partitions, `information_schema`, and PostgreSQL-managed schemas.
 
 Folder names are lowercase and portable:
 
@@ -77,13 +91,18 @@ Folder names are lowercase and portable:
 - `100% done` becomes `100%-done`.
 - `café` becomes `cafe`.
 
-Tables in `public` use `<table>`. Other schemas use `<schema>.<table>`. If normalized names collide, each directory receives a stable hash suffix. Use `table-paths.jsonl` to recover the exact schema and table names.
+Tables in `public` use `<table>`. Other schemas use `<schema>.<table>`. If normalized names collide, each directory receives a stable hash suffix. Use
+`table-paths.jsonl` to recover the exact schema and table names.
 
 ## Run behavior
 
+- Requires the usual sticky-bit protection on `/tmp`. Publication uses Perl's core exact-path `rename` and verifies the moved inode.
 - Scrapes up to five tables concurrently.
 - Uses one discovery connection and one connection per table for both output files.
 - Keeps the previous snapshot if discovery or scraping fails.
+- Verifies the published directory's identity before deleting the previous snapshot.
+  If publication fails, dbscrape attempts exact-path restoration. If another entry blocks restoration, the previous snapshot stays in a private
+  backup and its recovery path is printed. Resolve the conflicting `/tmp/tables` entry before recovering the backup.
 - Refuses to replace `/tmp/tables` when it is a symbolic link or is not owned by the current user.
 
 ## Development
@@ -94,6 +113,6 @@ Run the local behavior suite:
 ./tests/run.sh
 ```
 
-The suite uses a fake `psql` to check CLI behavior, file handling, failures, and
-concurrency. Changes to SQL or `psql` formatting also need verification against a
+The suite runs a sandboxed copy of the CLI with a fake `psql` to check credentials, TLS defaults, file handling, failures, and concurrency.
+It does not touch the real `/tmp/tables`. Changes to SQL or `psql` formatting also need verification against a
 real PostgreSQL database; the fake supplies precomputed table records.
