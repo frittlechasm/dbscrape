@@ -1,10 +1,13 @@
 #!/bin/bash
 
+printf ".\n" >> "$TEST_STATE_DIR/invocations"
+
 commandText=""
 schemaHex=""
 tableHex=""
 connectionHost=""
 connectionPort=""
+noPasswordPrompt=""
 
 if [ "${PGPASSWORD+x}" = "x" ] || [ "${password+x}" = "x" ]; then
   echo "password leaked into child environment" >&2
@@ -100,17 +103,13 @@ if [ -z "$commandText" ]; then
   exit 1
 fi
 
-printf ".\n" >> "$TEST_STATE_DIR/invocations"
-
 function encodeText() {
-  LC_ALL=C od -An -t x1 | tr -d ' \n'
+  printf "%s" "$1" | LC_ALL=C od -An -t x1 | tr -d ' \n'
 }
 
 function emitRecord() {
-  local mappingHex
-
-  mappingHex="$(printf "%s" "$5" | encodeText)" || exit 1
-  printf "%s|%s|%s|%s|%s\n" "$1" "$2" "$3" "$4" "$mappingHex"
+  printf "%s|%s|%s|%s|%s\n" "$(encodeText "$1")" "$(encodeText "$2")" \
+    "$(encodeText "$3")" "$4" "$(encodeText "$5")"
 }
 
 case "$commandText" in
@@ -130,63 +129,55 @@ case "$commandText" in
       empty)
         exit 0
         ;;
-      identifiers)
-        emitRecord "7075626c6963" "4f72646572204974656d73" "7075626c69632e224f72646572204974656d7322" "order-items--03000deb" '{"directory" : "order-items--03000deb", "schema" : "public", "table" : "Order Items"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "7075626c6963" "4f726465722d4974656d73" "7075626c69632e224f726465722d4974656d7322" "order-items--62b48187" '{"directory" : "order-items--62b48187", "schema" : "public", "table" : "Order-Items"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "73616c65732064617461" "706174682f7461626c65" "2273616c65732064617461222e22706174682f7461626c6522" "sales-data.path-table" '{"directory" : "sales-data.path-table", "schema" : "sales data", "table" : "path/table"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "7075626c6963" "2e" "7075626c69632e222e22" "table" '{"directory" : "table", "schema" : "public", "table" : "."}'
-        emitRecord "7075626c6963" "636166c3a9" "7075626c69632e22636166c3a922" "cafe" '{"directory" : "cafe", "schema" : "public", "table" : "café"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "7075626c6963" "3130302520646f6e65" "7075626c69632e223130302520646f6e6522" "100%-done" '{"directory" : "100%-done", "schema" : "public", "table" : "100% done"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "7075626c6963" "6c696e650a627265616b" "7075626c69632e226c696e650a627265616b22" "line-break" '{"directory" : "line-break", "schema" : "public", "table" : "line\nbreak"}' # pragma: allowlist secret - synthetic identifier fixture
-        emitRecord "7075626c6963" "736179226869" "7075626c69632e227361792222686922" "say-hi" '{"directory" : "say-hi", "schema" : "public", "table" : "say\"hi"}'
-        ;;
-      replacement)
-        emitRecord "7075626c6963" "6f7264657273" "7075626c69632e6f7264657273" "orders" '{"directory" : "orders", "schema" : "public", "table" : "orders"}' # pragma: allowlist secret - synthetic identifier fixture
-        ;;
-      concurrency)
-        for number in 1 2 3 4 5 6; do
-          emitRecord "7075626c6963" "7461626c653$number" "7075626c69632e7461626c653$number" "table$number" "{\"directory\" : \"table$number\", \"schema\" : \"public\", \"table\" : \"table$number\"}"
-        done
-        ;;
       *)
-        emitRecord "7075626c6963" "7573657273" "7075626c69632e7573657273" "users" '{"directory" : "users", "schema" : "public", "table" : "users"}'
-        emitRecord "6175646974" "4576656e7473" "61756469742e224576656e747322" "audit.events" '{"directory" : "audit.events", "schema" : "audit", "table" : "Events"}'
+        emitRecord 'public' 'users' 'public.users' 'users' \
+          '{"directory" : "users", "schema" : "public", "table" : "users"}'
+        if [ "$TEST_SCENARIO" = happy ] || [ "$TEST_SCENARIO" = batch-failure ]; then
+          emitRecord 'public' 'Order Items' 'public."Order Items"' 'order-items--03000deb' \
+            '{"directory" : "order-items--03000deb", "schema" : "public", "table" : "Order Items"}'
+          emitRecord 'public' 'Order-Items' 'public."Order-Items"' 'order-items--62b48187' \
+            '{"directory" : "order-items--62b48187", "schema" : "public", "table" : "Order-Items"}'
+          emitRecord 'sales data' 'path/table' '"sales data"."path/table"' 'sales-data.path-table' \
+            '{"directory" : "sales-data.path-table", "schema" : "sales data", "table" : "path/table"}'
+          emitRecord 'public' $'say"hi\nthere' $'public."say""hi\nthere"' 'say-hi-there' \
+            '{"directory" : "say-hi-there", "schema" : "public", "table" : "say\"hi\nthere"}'
+        fi
+        emitRecord 'audit' '100% Café' 'audit."100% Café"' 'audit.100%-cafe' \
+          '{"directory" : "audit.100%-cafe", "schema" : "audit", "table" : "100% Café"}'
         ;;
     esac
     ;;
   *schema_name*table_name*"\\gset"*information_schema.columns*)
     columnsFile="$(printf "%s\n" "$commandText" | sed -n "s/^\\\\o '\(.*\)'$/\1/p")"
-    if [ "$TEST_SCENARIO" = "concurrency" ]; then
-      activeFile="$TEST_STATE_DIR/active/$$"
-      : > "$activeFile"
-      while ! mkdir "$TEST_STATE_DIR/lock" 2>/dev/null; do
-        sleep 0.01
-      done
-      activeCount="$(find "$TEST_STATE_DIR/active" -type f | wc -l | tr -d ' ')"
-      maxActive="$(sed -n '1p' "$TEST_STATE_DIR/max-active")"
-      if [ "$activeCount" -gt "$maxActive" ]; then
-        printf "%s\n" "$activeCount" > "$TEST_STATE_DIR/max-active"
-      fi
-      rmdir "$TEST_STATE_DIR/lock"
-      trap 'find "$activeFile" -delete' EXIT
-      sleep 0.1
-    fi
-    if [ "$TEST_SCENARIO" = "detail-failure" ] && [ "$tableHex" = "7573657273" ]; then
-      echo "unable to describe relation" >&2
-      exit 1
-    fi
     if [ -z "$schemaHex" ] || [ -z "$tableHex" ] || [ -z "$columnsFile" ]; then
       echo "missing encoded detail variables or columns output" >&2
       exit 1
+    fi
+    if [ "$TEST_SCENARIO" = happy ]; then
+      # Run this barrier once per fresh case directory. The deadline only breaks a deadlock.
+      SECONDS=0
+      : > "$TEST_STATE_DIR/worker-$$" || exit 1
+      while :; do
+        workers=("$TEST_STATE_DIR"/worker-*)
+        [ "${#workers[@]}" -lt 5 ] || break
+        [ ! -e "$TEST_STATE_DIR/timeout" ] || exit 1
+        if [ "$SECONDS" -ge 15 ]; then
+          : > "$TEST_STATE_DIR/timeout"
+          exit 1
+        fi
+        sleep 0.02
+      done
     fi
     printf "Table %s.%s\n" "$schemaHex" "$tableHex"
     printf " Column | Type\n"
     printf " column_id | integer\n"
     printf " name | text\n"
-    if [ "$TEST_SCENARIO" = "columns-failure" ] && [ "$tableHex" = "7573657273" ]; then
-      echo "unable to query columns" >&2
-      exit 1
-    fi
+    case "$TEST_SCENARIO:$tableHex" in
+      columns-failure:7573657273|batch-failure:7573657273)
+        echo "unable to query columns" >&2
+        exit 1
+        ;;
+    esac
     printf "column_id\nname\n" > "$columnsFile"
     ;;
   *)

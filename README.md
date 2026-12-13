@@ -113,6 +113,6 @@ Run the local behavior suite:
 ./tests/run.sh
 ```
 
-The suite runs a sandboxed copy of the CLI with a fake `psql` to check credentials, TLS defaults, file handling, failures, and concurrency.
-It does not touch the real `/tmp/tables`. Changes to SQL or `psql` formatting also need verification against a
-real PostgreSQL database; the fake supplies precomputed table records.
+The suite checks credentials, TLS, identifier decoding, output paths, the five-worker limit, snapshot recovery, and self-updates.
+It runs a sandboxed copy of the CLI with a fake `psql` and leaves the real `/tmp/tables` untouched.
+The fake supplies precomputed table records. Verify SQL and `psql` formatting changes against a real PostgreSQL database.

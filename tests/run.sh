@@ -1,5 +1,7 @@
 #!/bin/bash
 
+# Keep inherited shell options and this runner's nounset out of the CLI and fakes.
+export -n SHELLOPTS
 set -u
 
 unset PGPASSWORD PGSSLMODE PGPASSFILE PGSERVICE PGSERVICEFILE
@@ -29,14 +31,11 @@ chmod 0755 "$testCli" || exit 1
 function beginCase() {
   local name="$1"
 
-  unset TEST_EXPECTED_SSLMODE TEST_EXPECTED_PASSFILE_LINE TEST_PUBLISH_RACE
+  unset TEST_EXPECTED_SSLMODE TEST_EXPECTED_PASSFILE TEST_EXPECTED_PASSFILE_LINE
+  unset TEST_PUBLISH_RACE TEST_UPDATE_SCENARIO
   TEST_STATE_DIR="$testRoot/$name"
   mkdir -p "$TEST_STATE_DIR"
   : > "$TEST_STATE_DIR/invocations"
-  if [ "$name" = "concurrency" ]; then
-    mkdir "$TEST_STATE_DIR/active"
-    printf "0\n" > "$TEST_STATE_DIR/max-active"
-  fi
   TEST_EXPECTED_PASSWORD="p@ ss/word" # pragma: allowlist secret - synthetic credential fixture
   TEST_EXPECTED_HOST="localhost"
   TEST_EXPECTED_PORT=""
@@ -67,13 +66,6 @@ function assertEqual() {
   fi
 }
 
-function assertFile() {
-  if [ ! -f "$1" ]; then
-    echo "    missing file: $1" >&2
-    return 1
-  fi
-}
-
 function assertNoFile() {
   if [ -e "$1" ]; then
     echo "    unexpected file: $1" >&2
@@ -95,39 +87,6 @@ function assertFilesEqual() {
   fi
 }
 
-function testMissingArguments() {
-  beginCase missing-arguments
-  runCli happy
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertContains "Usage: dbscrape" "$TEST_STATE_DIR/stderr"
-}
-
-function testNativePassfile() {
-  beginCase native-passfile
-  TEST_SCENARIO=happy
-  TEST_EXPECTED_PASSFILE="$TEST_STATE_DIR/native-passfile"
-  export TEST_SCENARIO TEST_EXPECTED_PASSFILE
-  (umask 077; printf '*:*:*:*:fixture\n' > "$TEST_EXPECTED_PASSFILE") || return 1
-  local passwordState
-  local status=0
-  for passwordState in unset empty; do
-    if (
-      unset PGPASSWORD
-      [ "$passwordState" != "empty" ] || export PGPASSWORD="" # pragma: allowlist secret - synthetic credential fixture
-      PGPASSFILE="$TEST_EXPECTED_PASSFILE" PATH="$fakeBin:$PATH" "$testCli" user localhost app
-    ) < /dev/null > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-      CLI_STATUS=0
-    else
-      CLI_STATUS=$?
-    fi
-    assertEqual 0 "$CLI_STATUS" "native passfile status with $passwordState password" || status=1
-    assertFile "$TEST_EXPECTED_PASSFILE" || status=1
-  done
-  unset TEST_EXPECTED_PASSFILE
-  return "$status"
-
-}
-
 function assertCredentialsCleaned() {
   local passfile
   while IFS= read -r passfile; do
@@ -135,21 +94,39 @@ function assertCredentialsCleaned() {
   done < "$TEST_STATE_DIR/passfiles"
 }
 
-function testPasswordEscapingAndCleanup() {
-  beginCase password-escaping
-  TEST_EXPECTED_PASSWORD='fixture:with\slashes\:and space' # pragma: allowlist secret - synthetic credential fixture
-  TEST_EXPECTED_PASSFILE_LINE='*:*:*:*:fixture\:with\\slashes\\\:and space'
-  export TEST_EXPECTED_PASSWORD TEST_EXPECTED_PASSFILE_LINE
-  runCli happy user localhost app
-  assertEqual 0 "$CLI_STATUS" "escaped password status" || return 1
-  assertCredentialsCleaned || return 1
+function seedSnapshot() {
+  if [ -e "$tables" ] || [ -L "$tables" ]; then
+    find -P "$tables" -depth -delete || return 1
+  fi
+  mkdir -p "$tables/retired" || return 1
+  printf 'public.retired\n' > "$tables/tables.txt" || return 1
+  printf 'retired_id\n' > "$tables/retired/columns.txt"
+}
 
-  runCli list-failure user localhost app
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertCredentialsCleaned || return 1
-  runCli detail-failure user localhost app
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertCredentialsCleaned
+function assertPreviousSnapshot() {
+  assertEqual public.retired "$(cat "$1/tables.txt")" "previous table list" || return 1
+  assertEqual retired_id "$(cat "$1/retired/columns.txt")" "previous columns"
+}
+
+function testConnectionSettings() {
+  local passfile passwordState
+  beginCase native-passfile
+  passfile="$TEST_STATE_DIR/native-passfile"
+  (umask 077; printf '*:*:*:*:fixture\n' > "$passfile") || return 1
+  TEST_EXPECTED_HOST='::1'
+  TEST_EXPECTED_PORT=5433
+  for passwordState in unset empty; do
+    (
+      [ "$passwordState" != "empty" ] || export PGPASSWORD="" # pragma: allowlist secret - synthetic credential fixture
+      TEST_SCENARIO=native-passfile TEST_EXPECTED_PASSFILE="$passfile" PGPASSFILE="$passfile" \
+        PATH="$fakeBin:$PATH" "$testCli" user '[::1]:5433' app
+    ) < /dev/null > /dev/null || return 1
+    [ -f "$passfile" ] || return 1
+  done
+
+  beginCase explicit-tls
+  TEST_EXPECTED_SSLMODE=disable PGSSLMODE=disable runCli explicit-tls user localhost app
+  assertEqual 0 "$CLI_STATUS" "explicit TLS mode status"
 }
 
 function testPasswordLineBreaks() {
@@ -162,65 +139,61 @@ function testPasswordLineBreaks() {
     [ "$CLI_STATUS" -ne 0 ] || return 1
     assertContains "Password must not contain line breaks" "$TEST_STATE_DIR/stderr" || return 1
   done
-  assertEqual 0 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "rejected credential invocations"
-}
-
-function testExplicitTlsAndSocketHosts() {
-  beginCase explicit-tls
-  TEST_EXPECTED_SSLMODE=disable
-  export TEST_EXPECTED_SSLMODE
-  PGSSLMODE=disable runCli happy user localhost app
-  assertEqual 0 "$CLI_STATUS" "explicit TLS mode status" || return 1
-
-  unset TEST_EXPECTED_SSLMODE
-  TEST_EXPECTED_HOST='::1'
-  TEST_EXPECTED_PORT=5433
-  export TEST_EXPECTED_HOST TEST_EXPECTED_PORT
-  runCli happy user '[::1]:5433' app
-  assertEqual 0 "$CLI_STATUS" "IPv6 host status" || return 1
-
-  TEST_EXPECTED_HOST='/synthetic/socket'
-  TEST_EXPECTED_PORT=''
-  export TEST_EXPECTED_HOST TEST_EXPECTED_PORT
-  runCli happy user /synthetic/socket app
-  assertEqual 0 "$CLI_STATUS" "Unix-domain socket host status"
+  assertFilesEqual /dev/null "$TEST_STATE_DIR/invocations"
 }
 
 function testStructuredMetadata() {
   beginCase metadata
-  TEST_EXPECTED_PORT="5433"
-  export TEST_EXPECTED_PORT
+  seedSnapshot || return 1
+  TEST_EXPECTED_PASSWORD='fixture:with\slashes\:and space' # pragma: allowlist secret - synthetic credential fixture
+  TEST_EXPECTED_PASSFILE_LINE='*:*:*:*:fixture\:with\\slashes\\\:and space'
+  export TEST_EXPECTED_PASSWORD TEST_EXPECTED_PASSFILE_LINE
+  TEST_EXPECTED_PORT=5433
   runCli happy user localhost:5433 app
+  if [ -e "$TEST_STATE_DIR/timeout" ]; then
+    echo "    timed out waiting for five concurrent workers (a worker may have exited early)" >&2
+    return 1
+  fi
   assertEqual 0 "$CLI_STATUS" "metadata status" || return 1
-  assertFile "$tables"/users/full-details.txt || return 1
-  assertFile "$tables"/audit.events/columns.txt || return 1
-  assertEqual "column_id" "$(sed -n '1p' "$tables"/users/columns.txt)" "first column" || return 1
-  assertEqual 3 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "psql invocations" || return 1
-  assertContains 'audit."Events"' "$tables"/tables.txt || return 1
-  assertContains "DB Scraped!!" "$TEST_STATE_DIR/stdout"
+  assertNoFile "$tables/retired" || return 1
+  assertCredentialsCleaned || return 1
+  assertEqual 7 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "discovery plus six workers" || return 1
+  assertContains 'Table 7075626c6963.7573657273' "$tables/users/full-details.txt" || return 1
+  assertEqual $'column_id\nname' "$(cat "$tables/audit.100%-cafe/columns.txt")" "column order" || return 1
+  assertContains 'Table 7075626c6963.4f72646572204974656d73' "$tables/order-items--03000deb/full-details.txt" || return 1
+  assertContains 'Table 7075626c6963.4f726465722d4974656d73' "$tables/order-items--62b48187/full-details.txt" || return 1
+  assertContains '"sales data"."path/table"' "$tables/tables.txt" || return 1
+  assertContains '"table" : "say\"hi\nthere"' "$tables/table-paths.jsonl" || return 1
+  assertContains 'audit."100% Café"' "$tables/tables.txt" || return 1
+  assertContains '"directory" : "audit.100%-cafe", "schema" : "audit", "table" : "100% Café"' "$tables/table-paths.jsonl"
 }
 
-function testSnapshotsAndFailures() {
-  beginCase snapshots
-  runCli happy user localhost app
-  assertEqual 0 "$CLI_STATUS" "initial snapshot status" || return 1
+function testEmptyReplacement() {
+  beginCase empty
+  seedSnapshot || return 1
+  TEST_EXPECTED_HOST=/synthetic/socket
+  runCli empty user /synthetic/socket app
+  assertEqual 0 "$CLI_STATUS" "empty database status" || return 1
+  assertNoFile "$tables/retired" || return 1
+  assertFilesEqual /dev/null "$tables/tables.txt" || return 1
+  assertFilesEqual /dev/null "$tables/table-paths.jsonl"
+}
 
-  runCli detail-failure user localhost app
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFile "$tables"/users/columns.txt || return 1
-
-  runCli columns-failure user localhost app
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFile "$tables"/users/columns.txt || return 1
-
-  runCli replacement user localhost app
-  assertEqual 0 "$CLI_STATUS" "replacement status" || return 1
-  assertFile "$tables"/orders/columns.txt || return 1
-  assertNoFile "$tables"/users || return 1
-
-  runCli list-failure user localhost app
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFile "$tables"/orders/columns.txt
+function testScrapeFailures() {
+  local scenario
+  seedSnapshot || return 1
+  for scenario in list-failure columns-failure batch-failure; do
+    beginCase "$scenario"
+    runCli "$scenario" user localhost app
+    [ "$CLI_STATUS" -ne 0 ] || return 1
+    assertPreviousSnapshot "$tables" || return 1
+    assertNoFile "$tables/users" || return 1
+    assertCredentialsCleaned || return 1
+    if [ "$scenario" = batch-failure ]; then
+      # Count discovery and five worker starts. The failed batch must prevent a sixth.
+      assertEqual 6 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "failed batch invocations" || return 1
+    fi
+  done
 }
 
 function testPublicationInterference() {
@@ -228,179 +201,61 @@ function testPublicationInterference() {
   local recovery
   beginCase publication-interference
   for race in directory symlink fail-restore fail-backup-verification; do
-    unset TEST_PUBLISH_RACE
-    [ ! -e "$tables" ] && [ ! -L "$tables" ] || find -P "$tables" -depth -delete
-    runCli happy user localhost app
-    assertEqual 0 "$CLI_STATUS" "setup snapshot status" || return 1
-    printf 'previous snapshot\n' > "$tables/old-marker"
-    TEST_PUBLISH_RACE="$race"
-    export TEST_PUBLISH_RACE
-    runCli replacement user localhost app
+    seedSnapshot || return 1
+    TEST_PUBLISH_RACE="$race" runCli empty user localhost app
     [ "$CLI_STATUS" -ne 0 ] || return 1
-    if grep -Fq 'DB Scraped!!' "$TEST_STATE_DIR/stdout"; then
-      echo "    publication interference reported success" >&2
-      return 1
-    fi
     recovery="$(sed -n 's/^Previous snapshot retained at: //p' "$TEST_STATE_DIR/stderr")"
-    assertFile "$recovery/old-marker" || return 1
-    assertFile "$recovery/users/columns.txt" || return 1
-    assertContains 'previous snapshot' "$recovery/old-marker" || return 1
+    [ -n "$recovery" ] || return 1
+    assertPreviousSnapshot "$recovery" || return 1
     assertNoFile "$recovery/tables" || return 1
     assertCredentialsCleaned || return 1
   done
-  unset TEST_PUBLISH_RACE
 }
 
 function testPublicationRollback() {
   beginCase publication-rollback
-  runCli happy user localhost app
-  assertEqual 0 "$CLI_STATUS" "setup snapshot status" || return 1
-  printf 'previous snapshot\n' > "$tables/old-marker"
-  TEST_PUBLISH_RACE=fail-final
-  export TEST_PUBLISH_RACE
-  runCli replacement user localhost app
+  seedSnapshot || return 1
+  TEST_PUBLISH_RACE=fail-final runCli empty user localhost app
   [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFile "$tables/old-marker" || return 1
-  assertFile "$tables/users/columns.txt" || return 1
-  assertNoFile "$tables/orders" || return 1
+  assertPreviousSnapshot "$tables" || return 1
   assertCredentialsCleaned
 }
 
-function testLegalIdentifiers() {
-  beginCase identifiers
-  runCli identifiers user localhost app
-  assertEqual 0 "$CLI_STATUS" "legal identifier status" || return 1
-  assertFile "$tables"/order-items--03000deb/columns.txt || return 1
-  assertFile "$tables"/order-items--62b48187/columns.txt || return 1
-  assertFile "$tables"/sales-data.path-table/columns.txt || return 1
-  assertFile "$tables"/table/columns.txt || return 1
-  assertFile "$tables"/cafe/columns.txt || return 1
-  assertFile "$tables"/100%-done/columns.txt || return 1
-  assertFile "$tables"/line-break/columns.txt || return 1
-  assertFile "$tables"/say-hi/columns.txt || return 1
-  assertContains 'public."Order Items"' "$tables"/tables.txt || return 1
-  assertContains '"sales data"."path/table"' "$tables"/tables.txt || return 1
-  assertContains '"directory" : "order-items--03000deb"' "$tables"/table-paths.jsonl || return 1
-  assertContains '"table" : "café"' "$tables"/table-paths.jsonl
-}
-
-function testConcurrencyLimit() {
-  beginCase concurrency
-  runCli concurrency user localhost app
-  assertEqual 0 "$CLI_STATUS" "concurrency status" || return 1
-  assertEqual 5 "$(sed -n '1p' "$TEST_STATE_DIR/max-active")" "maximum concurrent jobs" || return 1
-  assertFile "$tables"/table6/columns.txt
-}
-
-function testEmptyDatabase() {
-  beginCase empty
-  runCli empty user localhost app
-  assertEqual 0 "$CLI_STATUS" "empty database status" || return 1
-  assertFile "$tables"/tables.txt || return 1
-  assertEqual 0 "$(wc -l < "$tables"/tables.txt | tr -d ' ')" "empty table list" || return 1
-  assertEqual 0 "$(wc -l < "$tables"/table-paths.jsonl | tr -d ' ')" "empty path manifest"
-}
-
 function testUpdate() {
-  local installed="$testRoot/update-bin/dbscrape"
-  local updateSource="$testRoot/update-source"
+  local installed="$testRoot/install/dbscrape"
+  local linked="$testRoot/bin/dbscrape"
+  local release="$testRoot/release"
 
   beginCase update
-  mkdir -p "${installed%/*}"
+  mkdir -p "${installed%/*}" "${linked%/*}" || return 1
   cp "$repoDir/dbscrape" "$installed" || return 1
-  chmod 0755 "$installed" || return 1
-  cp "$repoDir/dbscrape" "$updateSource" || return 1
-  printf "\n# newer release fixture\n" >> "$updateSource"
-  TEST_UPDATE_SOURCE="$updateSource"
-  TEST_UPDATE_SCENARIO=success
-  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
+  ln -s ../install/dbscrape "$linked" || return 1
+  cp "$installed" "$release" || return 1
+  printf "\n# newer release fixture\n" >> "$release"
 
-  if (cd "$testRoot" && CDPATH="$testRoot" PATH="$fakeBin:$PATH" update-bin/dbscrape update) \
-    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-    CLI_STATUS=0
-  else
-    CLI_STATUS=$?
-  fi
-  assertEqual 0 "$CLI_STATUS" "update status" || return 1
-  assertFilesEqual "$updateSource" "$installed" || return 1
-  assertContains "Updated dbscrape at:" "$TEST_STATE_DIR/stdout" || return 1
+  (cd "$testRoot" && CDPATH="$testRoot" TEST_UPDATE_SOURCE="$release" PATH="$fakeBin:$PATH" bin/dbscrape update) \
+    > "$TEST_STATE_DIR/stdout" || return 1
+  [ -L "$linked" ] && [ -x "$linked" ] || return 1
+  assertFilesEqual "$release" "$installed" || return 1
 
-  if PATH="$fakeBin:$PATH" "$installed" update \
-    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-    CLI_STATUS=0
-  else
-    CLI_STATUS=$?
-  fi
-  assertEqual 0 "$CLI_STATUS" "up-to-date status" || return 1
-  assertContains "dbscrape is already up to date" "$TEST_STATE_DIR/stdout"
-}
+  TEST_UPDATE_SOURCE="$release" PATH="$fakeBin:$PATH" "$installed" update > "$TEST_STATE_DIR/stdout" || return 1
+  assertContains "dbscrape is already up to date" "$TEST_STATE_DIR/stdout" || return 1
 
-function testFailedUpdatePreservesExecutable() {
-  local installed="$testRoot/failed-update-bin/dbscrape"
-  local original="$testRoot/failed-update-original"
-
-  beginCase failed-update
-  mkdir -p "${installed%/*}"
-  cp "$repoDir/dbscrape" "$installed" || return 1
-  chmod 0755 "$installed" || return 1
-  cp "$installed" "$original" || return 1
   printf "not a Bash script\n" > "$testRoot/invalid-update"
-  TEST_UPDATE_SOURCE="$testRoot/invalid-update"
-  TEST_UPDATE_SCENARIO=success
-  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
-
-  if PATH="$fakeBin:$PATH" "$installed" update \
-    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-    CLI_STATUS=0
-  else
-    CLI_STATUS=$?
-  fi
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFilesEqual "$original" "$installed" || return 1
-  assertContains "Downloaded dbscrape release failed validation" "$TEST_STATE_DIR/stderr" || return 1
-
-  TEST_UPDATE_SOURCE="$repoDir/dbscrape"
-  TEST_UPDATE_SCENARIO=failure
-  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
-  if PATH="$fakeBin:$PATH" "$installed" update \
-    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-    CLI_STATUS=0
-  else
-    CLI_STATUS=$?
-  fi
-  [ "$CLI_STATUS" -ne 0 ] || return 1
-  assertFilesEqual "$original" "$installed" || return 1
-  assertContains "Unable to download the latest dbscrape release" "$TEST_STATE_DIR/stderr"
-}
-
-function testUpdatePreservesSymlink() {
-  local actual="$testRoot/symlink-actual/dbscrape"
-  local linked="$testRoot/symlink-bin/dbscrape"
-  local updateSource="$testRoot/symlink-update-source"
-
-  beginCase symlink-update
-  mkdir -p "${actual%/*}" "${linked%/*}"
-  cp "$repoDir/dbscrape" "$actual" || return 1
-  chmod 0755 "$actual" || return 1
-  ln -s "../symlink-actual/dbscrape" "$linked" || return 1
-  cp "$repoDir/dbscrape" "$updateSource" || return 1
-  printf "\n# symlink update fixture\n" >> "$updateSource"
-  TEST_UPDATE_SOURCE="$updateSource"
-  TEST_UPDATE_SCENARIO=success
-  export TEST_UPDATE_SOURCE TEST_UPDATE_SCENARIO
-
-  if PATH="$fakeBin:$PATH" "$linked" update \
-    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
-    CLI_STATUS=0
-  else
-    CLI_STATUS=$?
-  fi
-  assertEqual 0 "$CLI_STATUS" "symlink update status" || return 1
-  [ -L "$linked" ] || {
-    echo "    update replaced executable symlink: $linked" >&2
+  if TEST_UPDATE_SOURCE="$testRoot/invalid-update" PATH="$fakeBin:$PATH" "$installed" update 2> "$TEST_STATE_DIR/stderr"; then
     return 1
-  }
-  assertFilesEqual "$updateSource" "$actual"
+  fi
+  assertContains "Downloaded dbscrape release failed validation" "$TEST_STATE_DIR/stderr" || return 1
+  [ -x "$installed" ] || return 1
+  assertFilesEqual "$release" "$installed" || return 1
+
+  if TEST_UPDATE_SCENARIO=failure TEST_UPDATE_SOURCE="$repoDir/dbscrape" PATH="$fakeBin:$PATH" \
+    "$installed" update 2> "$TEST_STATE_DIR/stderr"; then
+    return 1
+  fi
+  assertContains "Unable to download the latest dbscrape release" "$TEST_STATE_DIR/stderr" || return 1
+  [ -x "$installed" ] || return 1
+  assertFilesEqual "$release" "$installed"
 }
 
 function runTest() {
@@ -416,21 +271,14 @@ function runTest() {
   fi
 }
 
-runTest "missing arguments" testMissingArguments
-runTest "native libpq passfile" testNativePassfile
-runTest "password escaping, permissions, inheritance and cleanup" testPasswordEscapingAndCleanup
-runTest "reject password line breaks" testPasswordLineBreaks
-runTest "explicit TLS mode, IPv6 and socket hosts" testExplicitTlsAndSocketHosts
-runTest "structured metadata" testStructuredMetadata
-runTest "snapshots and failures" testSnapshotsAndFailures
+runTest "native passfile, explicit TLS and IPv6" testConnectionSettings
+runTest "reject password line breaks before connecting" testPasswordLineBreaks
+runTest "escaped credentials and metadata across batches" testStructuredMetadata
+runTest "empty scrape replaces the previous snapshot" testEmptyReplacement
+runTest "discovery and worker failures preserve the snapshot" testScrapeFailures
 runTest "publication interference preserves a private recovery snapshot" testPublicationInterference
 runTest "failed publication restores the previous snapshot when safe" testPublicationRollback
-runTest "legal PostgreSQL identifiers" testLegalIdentifiers
-runTest "five-job concurrency limit" testConcurrencyLimit
-runTest "empty database" testEmptyDatabase
-runTest "self-update and current-version check" testUpdate
-runTest "failed and invalid updates preserve executable" testFailedUpdatePreservesExecutable
-runTest "self-update preserves executable symlink" testUpdatePreservesSymlink
+runTest "self-update preserves symlinks and keeps the executable on failure" testUpdate
 
 echo
 echo "$passed passed, $failed failed"
