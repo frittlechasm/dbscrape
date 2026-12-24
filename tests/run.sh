@@ -157,7 +157,7 @@ function testStructuredMetadata() {
   assertEqual 0 "$CLI_STATUS" "metadata status" || return 1
   assertNoFile "$tables/retired" || return 1
   assertCredentialsCleaned || return 1
-  assertEqual 7 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "discovery plus six workers" || return 1
+  assertEqual 6 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "discovery plus five shared sessions" || return 1
   assertContains 'Table 7075626c6963.7573657273' "$tables/users/full-details.txt" || return 1
   assertEqual $'column_id\nname' "$(cat "$tables/audit.100%-cafe/columns.txt")" "column order" || return 1
   assertContains 'Table 7075626c6963.4f72646572204974656d73' "$tables/order-items--03000deb/full-details.txt" || return 1
@@ -182,17 +182,18 @@ function testEmptyReplacement() {
 function testScrapeFailures() {
   local scenario
   seedSnapshot || return 1
-  for scenario in list-failure columns-failure batch-failure; do
+  # In directory-failure, psql exits 0 after the commands it received, so only the
+  # shard's pipeline status reports the failed mkdir.
+  for scenario in list-failure columns-failure directory-failure; do
     beginCase "$scenario"
     runCli "$scenario" user localhost app
     [ "$CLI_STATUS" -ne 0 ] || return 1
+    if [ "$scenario" != list-failure ]; then
+      assertContains "Database scrape failed" "$TEST_STATE_DIR/stderr" || return 1
+    fi
     assertPreviousSnapshot "$tables" || return 1
     assertNoFile "$tables/users" || return 1
     assertCredentialsCleaned || return 1
-    if [ "$scenario" = batch-failure ]; then
-      # Count discovery and five worker starts. The failed batch must prevent a sixth.
-      assertEqual 6 "$(wc -l < "$TEST_STATE_DIR/invocations" | tr -d ' ')" "failed batch invocations" || return 1
-    fi
   done
 }
 
@@ -273,7 +274,7 @@ function runTest() {
 
 runTest "native passfile, explicit TLS and IPv6" testConnectionSettings
 runTest "reject password line breaks before connecting" testPasswordLineBreaks
-runTest "escaped credentials and metadata across batches" testStructuredMetadata
+runTest "escaped credentials and metadata across shared sessions" testStructuredMetadata
 runTest "empty scrape replaces the previous snapshot" testEmptyReplacement
 runTest "discovery and worker failures preserve the snapshot" testScrapeFailures
 runTest "publication interference preserves a private recovery snapshot" testPublicationInterference

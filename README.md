@@ -98,7 +98,7 @@ Tables in `public` use `<table>`. Other schemas use `<schema>.<table>`. If norma
 
 - Requires the usual sticky-bit protection on `/tmp`. Publication uses Perl's core exact-path `rename` and verifies the moved inode.
 - Scrapes up to five tables concurrently.
-- Uses one discovery connection and one connection per table for both output files.
+- Uses one discovery connection and up to five scrape connections, each reused for its share of tables.
 - Keeps the previous snapshot if discovery or scraping fails.
 - Verifies the published directory's identity before deleting the previous snapshot.
   If publication fails, dbscrape attempts exact-path restoration. If another entry blocks restoration, the previous snapshot stays in a private

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Write a snapshot of PostgreSQL table and column metadata.
 
-# Propagate a failed psql command through pipelines that redirect its output.
+# Fail a shard when either its command generator or its psql session fails.
 set -o pipefail
 
 # Capture legacy input before any child process can inherit it.
@@ -196,8 +196,9 @@ function waitForJobs() {
 function validateHexIdentifier() {
   local value="$1"
 
+  # List digits explicitly: Bash 3.2 ranges follow locale collation and can admit letters like é.
   case "$value" in
-    ""|*[!0-9a-f]*) return 1 ;;
+    ""|*[!0123456789abcdef]*) return 1 ;;
   esac
   [ $((${#value} % 2)) -eq 0 ]
 }
@@ -225,15 +226,26 @@ function runPsql() {
     "${connectionArgs[@]}" "$@"
 }
 
-function fetchDetails() {
-  local schemaHex="$1"
-  local tableHex="$2"
-  local outputDir="$3"
-  local detailsQuery
+# Print psql commands for every shardCount-th validated record, starting at the given shard.
+function printShardCommands() {
+  local shard="$1"
+  local index=0
+  local schemaHex
+  local tableHex
+  local relationHex
+  local outputDir
+  local mappingHex
 
-  # Decode names inside psql, then quote them as identifiers before passing them to \d.
-  # Reuse the connection for columns, quietly switching format and output file.
-  detailsQuery="
+  while IFS='|' read -r schemaHex tableHex relationHex outputDir mappingHex; do
+    if [ $((index % shardCount)) -eq "$shard" ]; then
+      mkdir -p -- "$outputDir" || return 1
+      # Only validated hex and directory names reach this script, so they cannot close a quoted
+      # path or start another command. Decode names inside psql, then quote them as identifiers
+      # before passing them to \d. Run \d with QUIET off so a missing table is reported, then
+      # restore psql defaults for the next table.
+      printf "%s\n" "\\o '$outputDir/full-details.txt'
+\\set schema_hex $schemaHex
+\\set table_hex $tableHex
 SELECT pg_catalog.convert_from(pg_catalog.decode(:'schema_hex', 'hex'), 'UTF8') AS schema_name,
        pg_catalog.convert_from(pg_catalog.decode(:'table_hex', 'hex'), 'UTF8') AS table_name
 \\gset
@@ -247,12 +259,12 @@ FROM information_schema.columns
 WHERE table_schema = pg_catalog.convert_from(pg_catalog.decode(:'schema_hex', 'hex'), 'UTF8')
   AND table_name = pg_catalog.convert_from(pg_catalog.decode(:'table_hex', 'hex'), 'UTF8')
 ORDER BY ordinal_position;
-"
-
-  mkdir -p -- "$outputDir" \
-    && printf "%s\n" "$detailsQuery" \
-      | runPsql -v "schema_hex=$schemaHex" -v "table_hex=$tableHex" \
-        > "$outputDir/full-details.txt"
+\\pset format aligned
+\\pset tuples_only off
+\\set QUIET off" || return 1
+    fi
+    index=$((index + 1))
+  done < "$recordsFile"
 }
 
 if [ "$#" -eq 1 ] && [ "$1" = "update" ]; then
@@ -495,6 +507,7 @@ fi
 
 pids=()
 maxJobs=5
+tableCount=0
 # Validate every record before starting workers to avoid partially written results.
 while IFS='|' read -r schemaHex tableHex relationHex outputDir mappingHex; do
   if ! validateHexIdentifier "$schemaHex" \
@@ -510,23 +523,27 @@ while IFS='|' read -r schemaHex tableHex relationHex outputDir mappingHex; do
       exit 1
       ;;
   esac
+  tableCount=$((tableCount + 1))
 done < "$recordsFile"
 
-# Read the validated records again and scrape at most five tables concurrently.
+# Read the validated records again to write the table lists in order.
 while IFS='|' read -r schemaHex tableHex relationHex outputDir mappingHex; do
   appendDecodedHex "$relationHex" >> tables.txt || exit 1
   appendDecodedHex "$mappingHex" >> table-paths.jsonl || exit 1
-  fetchDetails "$schemaHex" "$tableHex" "$outputDir" &
-  pids+=("$!")
-
-  if [ "${#pids[@]}" -eq "$maxJobs" ]; then
-    if ! waitForJobs "${pids[@]}"; then
-      echo "Database scrape failed" >&2
-      exit 1
-    fi
-    pids=()
-  fi
 done < "$recordsFile"
+
+# Scrape at most five tables concurrently, streaming each shard through one psql connection.
+shardCount="$tableCount"
+if [ "$shardCount" -gt "$maxJobs" ]; then
+  shardCount="$maxJobs"
+fi
+shard=0
+while [ "$shard" -lt "$shardCount" ]; do
+  # Group the pipeline: Bash 3.2 can report only psql's status for a bare background pipeline.
+  { printShardCommands "$shard" | runPsql; } &
+  pids+=("$!")
+  shard=$((shard + 1))
+done
 
 if ! waitForJobs "${pids[@]}"; then
   echo "Database scrape failed" >&2
