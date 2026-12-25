@@ -34,18 +34,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            asset_name="$(gh release view "$GITHUB_REF_NAME" \
-              --json assets \
-              --jq '.assets[] | select(.name == "dbscrape") | .name')"
-            if [[ "$asset_name" == "dbscrape" ]]; then
+          is_draft="$(gh release view "$GITHUB_REF_NAME" \
+            --json isDraft --jq .isDraft 2>/dev/null || echo missing)"
+          case "$is_draft" in
+            missing)
+              gh release create "$GITHUB_REF_NAME" dbscrape \
+                --generate-notes \
+                --title "$GITHUB_REF_NAME" \
+                --verify-tag
+              ;;
+            true)
+              # An interrupted run can leave a draft with a missing or partial asset.
+              gh release upload "$GITHUB_REF_NAME" dbscrape --clobber
+              gh release edit "$GITHUB_REF_NAME" --draft=false --verify-tag
+              ;;
+            *)
+              # Published releases are immutable, so a missing asset cannot be added.
+              asset_name="$(gh release view "$GITHUB_REF_NAME" \
+                --json assets \
+                --jq '.assets[] | select(.name == "dbscrape") | .name')"
+              if [[ "$asset_name" != "dbscrape" ]]; then
+                echo "Published release $GITHUB_REF_NAME has no dbscrape asset; release a new version." >&2
+                exit 1
+              fi
               echo "GitHub release and dbscrape asset already exist: $GITHUB_REF_NAME"
-            else
-              gh release upload "$GITHUB_REF_NAME" dbscrape
-            fi
-          else
-            gh release create "$GITHUB_REF_NAME" dbscrape \
-              --generate-notes \
-              --title "$GITHUB_REF_NAME" \
-              --verify-tag
-          fi
+              ;;
+          esac
