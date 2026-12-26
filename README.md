@@ -30,6 +30,24 @@ To uninstall, remove the installed executable:
 rm "$HOME/.local/bin/dbscrape"
 ```
 
+### Verify a release before installing
+
+The installer and `dbscrape update` do not check provenance. To verify the script manually, run these commands
+in an empty directory with an authenticated GitHub CLI. They check that the download matches the attestation
+from the release workflow for the selected tag. Releases through `v0.1.2` predate attestations and will fail this check.
+
+```bash
+repo=frittlechasm/dbscrape
+tag=$(gh release view --repo "$repo" --json tagName --jq .tagName) &&
+  gh release download "$tag" --repo "$repo" --pattern dbscrape &&
+  gh attestation verify ./dbscrape --repo "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$tag"
+```
+
+Only after verification succeeds, install that same file with `install -m 0755 ./dbscrape "$HOME/.local/bin/dbscrape"`.
+Create the directory first with `mkdir -p "$HOME/.local/bin"` if needed.
+
 ## Usage
 
 ```bash
