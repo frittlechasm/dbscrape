@@ -17,6 +17,12 @@ Upgrade an installed copy to the latest release with:
 dbscrape update
 ```
 
+The installer accepts `--source` for a local file or URL. From a reviewed checkout, run `bash install.sh --source ./dbscrape`.
+For unattended installs, `DBSCRAPE_INSTALL_SOURCE` overrides `DBSCRAPE_INSTALL_URL`. An explicit `--source` takes precedence.
+
+`dbscrape update` downloads the release asset unless `DBSCRAPE_UPDATE_URL` overrides it.
+It follows symlinks and replaces the target file, so avoid running it on a link into a working checkout.
+
 To choose another directory:
 
 ```bash
@@ -62,7 +68,8 @@ PGPASSFILE="$HOME/.config/dbscrape/pgpass" dbscrape app_user db.example.com app_
 ```
 
 See the [libpq password-file format](https://www.postgresql.org/docs/current/libpq-pgpass.html).
-An interactive run prompts without echoing; leave it empty to use existing libpq credentials.
+With terminal input and neither `PGPASSFILE` nor `PGPASSWORD` set, the script prompts without echoing.
+Leave the prompt empty to use existing libpq credentials.
 Legacy `PGPASSWORD` input remains supported. It is removed from child environments and copied to a private, temporary passfile,
 which is deleted on exit. Prefer a passfile to avoid exposing the initial process environment. Password input cannot contain line breaks.
 Compatibility: an explicit `passfile=` in conninfo or a service now takes precedence over legacy `PGPASSWORD` or prompted input.
